@@ -1,0 +1,21 @@
+data:
+  root_dir: ./output_filter_event_rename
+  sequence_length: 60
+  image_size: 64
+
+validation:
+  outer_folds: 5
+  inner_folds: 5
+  random_seed: 42
+
+threshold:
+  objective: balanced_accuracy
+  source: inner_oof
+  grid_min: 0.0
+  grid_max: 1.0
+  grid_step: 0.01
+
+training:
+  batch_size: 8
+  learning_rate: 0.0002
+  epochs: 120
