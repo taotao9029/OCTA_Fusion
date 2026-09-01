@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
-"""Fusion 模型的独立 Group-out 训练入口。"""
+"""Fusion 模型的独立 Group-out 训练入口。
+
+"""
 
 import os
 from pathlib import Path
