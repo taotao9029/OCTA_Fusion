@@ -40,7 +40,6 @@ ORIG_H, ORIG_W = 1216, 1936
 IMG_H, IMG_W = 64, 64
 TIME_WINDOW = 0.02
 SEQ_LEN = 60
-MAX_POINTS = 8192
 BATCH_SIZE = 8
 EPOCHS = 120
 LR = 2e-4
@@ -241,32 +240,6 @@ def build_event_frames(
     return np.stack(frames, axis=0)
 
 
-def sample_sparse_events(t, x, y, p, n_points=MAX_POINTS, is_train=True):
-    if t is None or len(t) == 0:
-        return np.zeros((n_points, 4), dtype=np.float32)
-
-    n_ori = len(t)
-    if n_ori >= n_points:
-        if is_train:
-            idx = np.random.choice(n_ori, size=n_points, replace=False)
-        else:
-            idx = np.linspace(0, n_ori - 1, n_points).astype(np.int64)
-    else:
-        if is_train:
-            idx = np.random.choice(n_ori, size=n_points, replace=True)
-        else:
-            idx = np.arange(n_points) % n_ori
-
-    ts = t[idx]
-    xs = x[idx]
-    ys = y[idx]
-    ps = p[idx]
-    t_norm = (ts - t[0]) / max(t[-1] - t[0], 1e-8)
-    x_norm = xs / max(ORIG_W - 1, 1)
-    y_norm = ys / max(ORIG_H - 1, 1)
-    return np.stack([t_norm, x_norm, y_norm, ps], axis=-1).astype(np.float32)
-
-
 def extract_stat_features(t, x, y, p):
     if t is None or len(t) == 0:
         return np.zeros(12, dtype=np.float32)
@@ -322,14 +295,12 @@ class EventDataset(Dataset):
 
         t, x, y, p = parsed
         frame_seq = build_event_frames(t, x, y, p)
-        pts = sample_sparse_events(t, x, y, p, is_train=self.is_train)
         stat_feat = extract_stat_features(t, x, y, p)
         if self.stat_mean is not None and self.stat_std is not None:
             stat_feat = (stat_feat - self.stat_mean) / (self.stat_std + 1e-8)
 
         return (
             torch.from_numpy(frame_seq),
-            torch.from_numpy(pts),
             torch.from_numpy(stat_feat),
             torch.tensor(int(info["label"]), dtype=torch.long),
             info["video_key"],
@@ -459,7 +430,7 @@ class EventFusionNet(nn.Module):
             nn.Linear(128, 2),
         )
 
-    def forward(self, frame_seq, pts, stat_feat):
+    def forward(self, frame_seq, stat_feat):
         features = []
         if self.use_frame:
             features.append(self.branch_a(frame_seq))
@@ -582,14 +553,13 @@ def ensemble_eval(model_cls, ckpt_list, loader, threshold=0.5, ablation="full"):
         models.append(model)
 
     records = []
-    for frame_seq, pts, stat_feat, label, video_keys in tqdm(
+    for frame_seq, stat_feat, label, video_keys in tqdm(
         loader, desc="ensemble_eval"
     ):
         frame_seq = frame_seq.to(DEVICE)
-        pts = pts.to(DEVICE)
         stat_feat = stat_feat.to(DEVICE)
 
-        logits = [model(frame_seq, pts, stat_feat) for model in models]
+        logits = [model(frame_seq, stat_feat) for model in models]
         logits_avg = torch.stack(logits, dim=0).mean(dim=0)
         prob = F.softmax(logits_avg, dim=-1)[:, 1].cpu().numpy()
         labels = label.cpu().numpy()
@@ -853,14 +823,13 @@ def clone_state_dict(model):
 def train_one_epoch(model, loader, loss_fn, optimizer):
     model.train()
     total_loss = 0.0
-    for frame_seq, pts, stat_feat, label, _ in tqdm(loader, desc="train"):
+    for frame_seq, stat_feat, label, _ in tqdm(loader, desc="train"):
         frame_seq = frame_seq.to(DEVICE)
-        pts = pts.to(DEVICE)
         stat_feat = stat_feat.to(DEVICE)
         label = label.to(DEVICE)
 
         optimizer.zero_grad(set_to_none=True)
-        logits = model(frame_seq, pts, stat_feat)
+        logits = model(frame_seq, stat_feat)
         loss = loss_fn(logits, label)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=5.0)
@@ -925,7 +894,6 @@ def save_final_model_bundle(
             "img_w": int(IMG_W),
             "time_window": float(TIME_WINDOW),
             "seq_len": int(SEQ_LEN),
-            "max_points": int(MAX_POINTS),
             "max_seg_per_video": int(MAX_SEG_PER_VIDEO),
             "agg_mode": str(AGG_MODE),
             "topk_num": int(TOPK_NUM),
@@ -1085,10 +1053,9 @@ def validation_loss_from_model(model, loader, loss_fn):
     model.eval()
     loss_sum = 0.0
     sample_count = 0
-    for frame_seq, pts, stat_feat, label, _ in loader:
+    for frame_seq, stat_feat, label, _ in loader:
         logits = model(
             frame_seq.to(DEVICE),
-            pts.to(DEVICE),
             stat_feat.to(DEVICE),
         )
         batch_size = int(label.shape[0])
@@ -1101,11 +1068,10 @@ def validation_loss_from_model(model, loader, loss_fn):
 def ensemble_eval_from_model(model, loader, threshold=0.5, desc="eval"):
     model.eval()
     records = []
-    for frame_seq, pts, stat_feat, label, video_keys in tqdm(loader, desc=desc):
+    for frame_seq, stat_feat, label, video_keys in tqdm(loader, desc=desc):
         frame_seq = frame_seq.to(DEVICE)
-        pts = pts.to(DEVICE)
         stat_feat = stat_feat.to(DEVICE)
-        logits = model(frame_seq, pts, stat_feat)
+        logits = model(frame_seq, stat_feat)
         prob = F.softmax(logits, dim=-1)[:, 1].cpu().numpy()
         labels = label.cpu().numpy()
         for pr, lb, key in zip(prob, labels, video_keys):
@@ -1120,11 +1086,10 @@ def ensemble_eval_from_model(model, loader, threshold=0.5, desc="eval"):
 def ensemble_eval_loaded_models(models, loader, threshold=0.5, desc="offline_eval"):
     """使用已加载 bundle 中的多个模型进行离线视频级评估。"""
     records = []
-    for frame_seq, pts, stat_feat, label, video_keys in tqdm(loader, desc=desc):
+    for frame_seq, stat_feat, label, video_keys in tqdm(loader, desc=desc):
         frame_seq = frame_seq.to(DEVICE)
-        pts = pts.to(DEVICE)
         stat_feat = stat_feat.to(DEVICE)
-        logits = [model(frame_seq, pts, stat_feat) for model in models]
+        logits = [model(frame_seq, stat_feat) for model in models]
         logits_avg = torch.stack(logits, dim=0).mean(dim=0)
         prob = F.softmax(logits_avg, dim=-1)[:, 1].cpu().numpy()
         labels = label.cpu().numpy()
@@ -2081,3 +2046,4 @@ def save_auc_pr_curves(prediction_frames):
 
 if __name__ == "__main__":
     main()
+
