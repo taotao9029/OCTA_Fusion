@@ -2,6 +2,9 @@ import os
 import re
 import random
 import math
+import hashlib
+import json
+import subprocess
 from datetime import datetime
 
 import numpy as np
@@ -33,7 +36,7 @@ from einops import rearrange
 # ============================================================
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-ROOT_DIR = "./data/filter_event"
+ROOT_DIR = "/home/wxy/Classification/syy/syy/strock_test/OCTA_pytorch/cpu/output_filter_event_rename"
 SAVE_ROOT = "./output"
 
 ORIG_H, ORIG_W = 1216, 1936
@@ -71,15 +74,19 @@ EPOCH_METRIC_COLUMNS = [
 ]
 RUN_MANIFEST_COLUMNS = [
     "run_id", "model", "ablation", "outer_fold", "seed", "config_file",
-    "config_sha256", "code_commit", "start_time", "end_time",
-    "selected_epoch", "selected_threshold", "threshold_objective",
-    "checkpoint_path",
+    "config_sha256", "training_manifest_sha256", "code_commit",
+    "start_time", "end_time", "selected_epoch", "selected_threshold",
+    "threshold_objective", "checkpoint_path", "relative_path", "bytes",
+    "sha256",
 ]
 PREDICTION_COLUMNS = [
     "model", "ablation", "animal_id", "label", "outer_fold",
     "probability", "fold_threshold", "prediction", "threshold_objective",
     "checkpoint_id",
 ]
+CONFIG_SNAPSHOT_PATH = ""
+CONFIG_SHA256 = ""
+CODE_COMMIT = ""
 
 
 def seed_everything(seed):
@@ -694,9 +701,105 @@ def save_split_manifest(video_meta, output_path):
     )
 
 
+def sha256_file(file_path):
+    """计算文件 SHA-256。"""
+    digest = hashlib.sha256()
+    with open(file_path, "rb") as file_obj:
+        for chunk in iter(lambda: file_obj.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def get_git_commit():
+    """获取当前代码所在 Git 仓库的完整 commit。"""
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=os.path.dirname(os.path.abspath(__file__)),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
+            check=False,
+        )
+        commit = result.stdout.strip()
+        return commit if commit else "not_available"
+    except (OSError, subprocess.SubprocessError):
+        return "not_available"
+
+
+def build_config_snapshot():
+    """收集本次训练使用的配置。"""
+    config_names = [
+        "ROOT_DIR", "SAVE_ROOT", "MAX_POINTS", "ORIG_H", "ORIG_W",
+        "IMG_H", "IMG_W", "TIME_WINDOW", "SEQ_LEN", "BATCH_SIZE",
+        "EPOCHS", "LR", "WARMUP_EPOCH", "RANDOM_SEED", "N_FOLD",
+        "INNER_N_FOLD", "THRESHOLD_OBJECTIVE", "WEIGHT_DECAY",
+        "FOCAL_GAMMA", "FOCAL_ALPHA", "TOP_K_CKPT", "MIN_DELTA",
+        "MAX_SEG_PER_VIDEO", "EARLY_STOP_PATIENCE", "AGG_MODE", "TOPK_NUM",
+        "NUM_WORKERS", "BOOTSTRAP_REPS", "CALIBRATION_BINS",
+        "ABLATION_MODES",
+    ]
+    config = {"source_file": os.path.abspath(__file__)}
+    for name in config_names:
+        if name not in globals():
+            continue
+        value = globals()[name]
+        if isinstance(value, tuple):
+            value = list(value)
+        if isinstance(value, torch.device):
+            value = str(value)
+        config[name] = value
+    return config
+
+
+def prepare_run_metadata():
+    """生成配置快照、配置 SHA-256 和代码 commit。"""
+    global CONFIG_SNAPSHOT_PATH, CONFIG_SHA256, CODE_COMMIT
+
+    os.makedirs(SAVE_ROOT, exist_ok=True)
+    config_path = os.path.abspath(
+        os.path.join(SAVE_ROOT, "config_snapshot.json")
+    )
+    with open(config_path, "w", encoding="utf-8") as file_obj:
+        json.dump(
+            build_config_snapshot(),
+            file_obj,
+            ensure_ascii=False,
+            indent=2,
+            sort_keys=True,
+            default=str,
+        )
+        file_obj.write("\n")
+
+    CONFIG_SNAPSHOT_PATH = config_path
+    CONFIG_SHA256 = sha256_file(config_path)
+    CODE_COMMIT = get_git_commit()
+
+
 def save_run_manifest(summary, output_root, ablation):
-    """保存每个 outer fold 的运行、阈值和模型文件记录。"""
-    end_time = datetime.now().isoformat(timespec="seconds")
+    """保存正式运行清单、模型文件哈希并清理重复列。"""
+    global CONFIG_SNAPSHOT_PATH, CONFIG_SHA256, CODE_COMMIT
+
+    if not CONFIG_SNAPSHOT_PATH:
+        prepare_run_metadata()
+
+    model_paths = []
+    for relative_model_path in summary["model_bundle"].astype(str):
+        model_path = os.path.abspath(
+            os.path.join(output_root, relative_model_path)
+        )
+        if not os.path.isfile(model_path):
+            raise FileNotFoundError(f"模型文件不存在：{model_path}")
+        model_paths.append(model_path)
+
+    training_manifest_path = os.path.abspath(
+        os.path.join(output_root, "split_manifest.csv")
+    )
+    if not os.path.isfile(training_manifest_path):
+        raise FileNotFoundError(
+            f"训练划分清单不存在：{training_manifest_path}"
+        )
+
     required = pd.DataFrame({
         "run_id": [
             f"fusion_{ablation}_outer_fold_{int(fold)}"
@@ -706,35 +809,53 @@ def save_run_manifest(summary, output_root, ablation):
         "ablation": ablation,
         "outer_fold": summary["outer_fold"].astype(int),
         "seed": RANDOM_SEED,
-        "config_file": "",
-        "config_sha256": "",
-        "code_commit": "",
+        "config_file": CONFIG_SNAPSHOT_PATH,
+        "config_sha256": CONFIG_SHA256,
+        "training_manifest_sha256": sha256_file(training_manifest_path),
+        "code_commit": CODE_COMMIT,
         "start_time": RUN_START_TIME,
-        "end_time": end_time,
+        "end_time": datetime.now().isoformat(timespec="seconds"),
         "selected_epoch": summary["final_epochs"],
         "selected_threshold": summary["threshold"],
         "threshold_objective": THRESHOLD_OBJECTIVE,
-        "checkpoint_path": [
-            os.path.abspath(os.path.join(output_root, path))
-            for path in summary["model_bundle"]
+        "checkpoint_path": model_paths,
+        "relative_path": [
+            os.path.relpath(path, SAVE_ROOT).replace(os.sep, "/")
+            for path in model_paths
         ],
+        "bytes": [os.path.getsize(path) for path in model_paths],
+        "sha256": [sha256_file(path) for path in model_paths],
     })
-    extras = summary.drop(columns=["threshold"], errors="ignore").reset_index(drop=True)
-    manifest = pd.concat([required, extras], axis=1)
+
+    # 仅补充正式字段中不存在的列，避免 concat 产生重复列。
+    extras = summary.drop(
+        columns=["threshold"],
+        errors="ignore",
+    ).reset_index(drop=True)
+    manifest = required.copy()
+    for column in extras.columns:
+        if column not in manifest.columns:
+            manifest[column] = extras[column].to_numpy()
+
+    manifest = manifest.loc[:, ~manifest.columns.duplicated()]
     ordered_columns = RUN_MANIFEST_COLUMNS + [
-        column for column in manifest.columns if column not in RUN_MANIFEST_COLUMNS
+        column for column in manifest.columns
+        if column not in RUN_MANIFEST_COLUMNS
     ]
+    manifest = manifest[ordered_columns]
+
     logs_dir = os.path.join(output_root, "logs")
     os.makedirs(logs_dir, exist_ok=True)
-    manifest[ordered_columns].to_csv(
+    manifest.to_csv(
         os.path.join(logs_dir, "run_manifest.csv"),
         index=False,
         encoding="utf-8",
     )
+
     global_path = os.path.join(SAVE_ROOT, "logs", "run_manifest.csv")
     os.makedirs(os.path.dirname(global_path), exist_ok=True)
-    header = not os.path.exists(global_path)
-    manifest[ordered_columns].to_csv(
+    header = not os.path.exists(global_path) or os.path.getsize(global_path) == 0
+    manifest.to_csv(
         global_path,
         mode="a",
         header=header,
@@ -752,12 +873,17 @@ def consolidate_epoch_metrics():
             continue
         path = os.path.join(root, "epoch_metrics.csv")
         try:
-            rows.append(pd.read_csv(path))
+            epoch_frame = pd.read_csv(path)
+            epoch_frame = epoch_frame.loc[
+                :, ~epoch_frame.columns.duplicated()
+            ]
+            rows.append(epoch_frame)
         except (OSError, pd.errors.EmptyDataError):
             continue
     logs_dir = os.path.join(SAVE_ROOT, "logs")
     os.makedirs(logs_dir, exist_ok=True)
     combined = pd.concat(rows, ignore_index=True) if rows else pd.DataFrame()
+    combined = combined.loc[:, ~combined.columns.duplicated()]
     for column in EPOCH_METRIC_COLUMNS:
         if column not in combined.columns:
             combined[column] = np.nan
@@ -1570,6 +1696,7 @@ def main():
     RUN_START_TIME = datetime.now().isoformat(timespec="seconds")
     os.makedirs(SAVE_ROOT, exist_ok=True)
     os.makedirs(os.path.join(SAVE_ROOT, "logs"), exist_ok=True)
+    prepare_run_metadata()
     pd.DataFrame(columns=RUN_MANIFEST_COLUMNS).to_csv(
         os.path.join(SAVE_ROOT, "logs", "run_manifest.csv"),
         index=False,
@@ -2046,4 +2173,3 @@ def save_auc_pr_curves(prediction_frames):
 
 if __name__ == "__main__":
     main()
-
