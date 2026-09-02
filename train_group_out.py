@@ -12,21 +12,55 @@ from sklearn.model_selection import StratifiedGroupKFold
 
 import train_fusion as model
 from group_out_common import (
-    attach_manifest,
-    load_group_manifest,
     save_group_predictions,
     validate_group_table,
 )
 
 
 FUSION_ROOT_DIR = model.ROOT_DIR
-MANIFEST_PATH = "./data/rename_manifest_with_groups.csv"
+LEAVE_DATE_MANIFEST_PATH = (
+    "/home/wxy/Classification/syy/syy/strock_test/OCTA_pytorch/"
+    "OCTA_Fusion/feature_out/leave_date.csv"
+)
 OUTPUT_ROOT = "./output/fusion_group_out_results"
-GROUP_TYPES = {
-    "session": "session_id",
-    "date": "date",
-}
+GROUP_TYPES = {"date": "date"}
+EXPECTED_DATES = {"2025-10-28", "2025-11-01", "2025-11-03"}
 ABLATION_MODE = "full"
+
+
+def load_leave_date_manifest(manifest_path):
+    manifest = pd.read_csv(
+        manifest_path,
+        dtype={"animal_id": str, "video_key": str, "date": str},
+    )
+    manifest.columns = manifest.columns.astype(str).str.strip()
+    required = {"animal_id", "video_key", "label", "group", "date"}
+    missing = required - set(manifest.columns)
+    if missing:
+        raise ValueError(f"leave_date.csv 缺少字段：{sorted(missing)}")
+
+    for column in ("animal_id", "video_key", "date"):
+        manifest[column] = manifest[column].astype(str).str.strip()
+    manifest["label"] = manifest["label"].astype(int)
+    manifest["group"] = manifest["group"].astype(int)
+
+    if manifest["video_key"].duplicated().any():
+        duplicated = manifest.loc[
+            manifest["video_key"].duplicated(keep=False), "video_key"
+        ].tolist()
+        raise ValueError(f"leave_date.csv 存在重复视频：{duplicated[:10]}")
+    if set(manifest["group"]) != {1, 2, 3}:
+        raise ValueError("leave_date.csv 的 group 必须恰好为 1、2、3")
+    if set(manifest["date"]) != EXPECTED_DATES:
+        raise ValueError(
+            "leave_date.csv 的日期必须恰好为："
+            f"{sorted(EXPECTED_DATES)}"
+        )
+    if not manifest.groupby("group")["date"].nunique().eq(1).all():
+        raise ValueError("leave_date.csv 中同一 group 对应了多个日期")
+    if not manifest.groupby("date")["group"].nunique().eq(1).all():
+        raise ValueError("leave_date.csv 中同一日期对应了多个 group")
+    return manifest
 
 
 def load_samples():
@@ -34,8 +68,34 @@ def load_samples():
     if not samples:
         raise FileNotFoundError(f"没有找到 Fusion 样本：{FUSION_ROOT_DIR}")
     sample_frame = pd.DataFrame(samples)
-    manifest = load_group_manifest(MANIFEST_PATH)
-    sample_frame = attach_manifest(sample_frame, manifest)
+    manifest = load_leave_date_manifest(LEAVE_DATE_MANIFEST_PATH)
+
+    sample_keys = set(sample_frame["video_key"].astype(str))
+    manifest_keys = set(manifest["video_key"])
+    if sample_keys != manifest_keys:
+        missing = sorted(sample_keys - manifest_keys)
+        extra = sorted(manifest_keys - sample_keys)
+        raise ValueError(
+            "Fusion 数据与 leave_date.csv 视频集合不一致："
+            f"清单缺少={missing[:10]}，清单多出={extra[:10]}"
+        )
+
+    metadata = manifest[["video_key", "label", "group", "date"]].rename(
+        columns={"label": "manifest_label"}
+    )
+    sample_frame = sample_frame.merge(
+        metadata,
+        on="video_key",
+        how="left",
+        validate="many_to_one",
+    )
+    label_mismatch = sample_frame["label"].astype(int).ne(
+        sample_frame["manifest_label"].astype(int)
+    )
+    if label_mismatch.any():
+        bad = sample_frame.loc[label_mismatch, "video_key"].unique().tolist()
+        raise ValueError(f"Fusion 数据与 leave_date.csv 标签不一致：{bad[:10]}")
+    sample_frame = sample_frame.drop(columns="manifest_label")
     return sample_frame
 
 
