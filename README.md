@@ -1,88 +1,75 @@
-# Stroke GPU Classification Project
+# Dual-Stream Neurovascular Fusion Network for OCTA Stroke Classification
 
-本项目用于从小鼠眼底/OCTA 视频中提取血管微循环事件特征，并训练/推理脑卒中二分类模型。当前整理后的主线流程是：视频取清晰帧 -> 血管分割 -> 视频事件流生成 -> 血管区域事件过滤 -> Fusion模型脑卒分类 。
+[中文说明 / Chinese overview](#中文说明)
 
-## 当前目录结构
+This repository implements a **Dual-Stream Neurovascular Fusion Network (DNF-Net)** for binary stroke classification from mouse fundus OCTA videos. The model combines an event-frame stream, which captures spatial-temporal vascular activity, with a statistical stream describing event dynamics. An adaptive softmax gate learns the contribution of each stream before classification.
 
-```
-.
-├── README.md                   # 
-├── seg.py                      # 眼底血管分割
-├── event_filter.py             # 血管区域事件流过滤
-├── Video2Events.py             # 视频提取事件流
-├── train_group_out.py          # 训练group_out整体流程
-├── train_fusion.py             # 训练五折整体流程
-├── requirements.txt            # 运行所需要的环境
-├── data/                       # 当前数据存放位置
-├── log/                        # 当前训练日志存放位置
-├── output                      # 当前结果存放位置
-└── 
-```
+## Architecture
 
+`OCTA video → event stream + vascular filtering → event-frame encoder + statistical encoder → adaptive gated fusion → classification head`.
 
-## 训练整体流程
+The frame branch uses 3-D convolutions and temporal Transformer encoding. The statistical branch extracts twelve interpretable event descriptors. The fusion gate produces normalized branch weights, enabling contribution analysis and controlled ablation (`full`, `wo_frame`, `wo_stat`).
 
-当前血管视频转换成事件流：
+## Installation
 
 ```bash
-python Video2Events.py 
+conda env create -f yaml/environment-fusion.yaml
+conda activate fusion
+pip install -r requirements.txt
+python -c "import torch; print(torch.__version__, torch.cuda.is_available())"
 ```
 
-脚本会执行：
+CUDA is recommended; CPU execution is supported for verification but is slower. Python 3.10 and the pinned versions in `yaml/environment-fusion.yaml` are recommended for reproducibility.
 
-将整段视频转换为临时事件流 。
+## Data requirements
 
+Event CSV files must contain `timestamp(s)`, `x`, `y`, and `polarity`. The default layout is:
 
-当前血管分割区域：
+```text
+output_filter_event/
+├── 0/   # healthy
+└── 1/   # stroke
+```
+
+The fixed five-fold split is read from `split_manifest.csv`. Keep `video_key` consistent across original and augmented views. Do not regenerate folds during evaluation.
+
+## Reproducible workflow
 
 ```bash
-python seg.py
+python Video2Events.py       # convert videos to event streams
+python seg.py                # generate vessel masks
+python event_filter.py       # retain vessel-region events
+python train_fusion.py       # nested five-fold training and ablations
+python train_group_out.py    # leave-date-out external validation
+python audit_outputs.py      # manifests, hashes and runtime report
 ```
 
-脚本会执行：
+Before training, verify `yaml/fusion.yaml`, especially data root, sequence length, image size, fold numbers, threshold objective, batch size, learning rate and epochs.
 
-得到每一个视频的血管分割区域 。
+## Evaluation protocol
 
+Outer-test videos are evaluated exactly once. Epochs and thresholds are selected only from inner validation/OOF predictions. `predictions_original_only.csv` uses original views only; `predictions_tta.csv` aggregates original and augmented views with the fixed original-only threshold. Report ROC-AUC, PR-AUC, accuracy, balanced accuracy, F1, sensitivity and specificity.
 
-当前视频流的血管区域过滤：
+## Outputs
 
-```bash
-python event_filter.py
-```
+Each ablation directory under `output/` contains model bundles, `predictions_original_only.csv`, `predictions_tta.csv`, `sample_view_manifest.csv`, `run_manifest.json`, `resolved_config.yaml`, `runtime_report.json`, `checkpoint_sha256.csv`, and `requirements-lock.txt`. The sample manifest records `animal_id`, `source_video_id`, filepath, label, fold, view identity, augmentation type and seed. Gate weights and audit diagnostics are retained for interpretability.
 
-脚本会执行：
+## Group-out validation
 
-过滤得到每一个事件流的的血管区域 。
+Place the independent date grouping in `leave_date.csv`, then run `train_group_out.py`. The held-out date must not be used for model selection. Save its predictions, configuration hash, checkpoint hash, runtime report and Git commit together.
 
+## Repository layout
 
-五折整体流程：
+`train_fusion.py` — nested five-fold training; `train_group_out.py` — date-based external validation; `audit_outputs.py` — audit export; `yaml/` — configuration and environment; `feature_out/` — features and split manifests; `output/` — checkpoints, predictions and reports.
 
-```bash
-python train_fusion.py
-```
+## 中文说明
 
-脚本会执行：
+DNF-Net 是面向 OCTA 脑卒中分类的双流神经血管融合网络：帧分支提取时空血管活动，统计分支提取十二维事件动力学特征，随后通过自适应 Softmax 门控融合。项目支持固定嵌套五折、leave-date-out 外部验证、original-only/TTA 分离、门控权重分析和完整审计清单。安装、数据格式和运行命令以上方英文说明为准。
 
-五折训练的每个epoch的结果以及训练过程 。
+## Citation
 
+When using this repository, cite the associated study and report the model version, split manifest, configuration hash and Git commit.
 
-RF的group_out整体流程：
+## Copyright
 
-```bash
-python train_group_out.py
-```
-
-脚本会执行：
-
-RF的group_out的训练结果以及中间结果 。
-
-## 主要依赖
-
-项目有独立的 `requirements.txt`，请执行 pip install -r requirements.txt 安装当前环境：
-
-
-## 维护建议
-
-1. 后续新增实验脚本建议放入 `experiments/`，不要继续堆在项目根目录。
-2. 生成图片、临时 CSV、解释结果建议统一输出到 `outputs/`。
-
+Copyright (c) 2025 Taotao9029. All rights reserved.
