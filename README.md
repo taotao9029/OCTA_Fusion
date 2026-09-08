@@ -1,4 +1,4 @@
-# Dual-Stream Neurovascular Fusion Network for OCTA Stroke Classification
+# RetinaFuse：Dual-Stream Neurovascular Fusion Network for OCTA Stroke Classification
 
 [中文说明 / Chinese overview](#中文说明)
 
